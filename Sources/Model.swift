@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import CoreAudio
+import AVFoundation
 
 // MARK: - Fader law
 
@@ -34,21 +35,78 @@ enum Taper {
 
 // MARK: - Data
 
+/// One strip: an app (all of its audio processes) or a hardware input such as a mic or line-in.
 struct Channel: Codable, Identifiable, Equatable {
-    var id: String                  // bundle ID
+    static let inputPrefix = "input:"
+
+    var id: String                  // bundle ID, or "input:" + device UID
     var name: String
     var db = 0.0
+    var pan = 0.0                   // -1 left … +1 right
     var muted = false
     var solo = false
+    var toA = true                  // feeds the main output
+    var toB = false                 // feeds the second output
+    var mono = true                 // inputs only: first channel to both sides
     var slot = 0                    // engine slot, reassigned on load
+    var fx = FX()
 
-    var short: String { name.replacingOccurrences(of: "Google ", with: "").replacingOccurrences(of: "Microsoft ", with: "") }
+    var isInput: Bool { id.hasPrefix(Self.inputPrefix) }
+    var inputUID: String? { isInput ? String(id.dropFirst(Self.inputPrefix.count)) : nil }
+    var short: String {
+        name.replacingOccurrences(of: "Google ", with: "").replacingOccurrences(of: "Microsoft ", with: "")
+            .replacingOccurrences(of: "MacBook Pro ", with: "").replacingOccurrences(of: "Microphone", with: "Mic")
+    }
+
+    init(id: String, name: String, slot: Int = 0) {
+        self.id = id
+        self.name = name
+        self.slot = slot
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, db, pan, muted, solo, toA, toB, mono, slot, fx }
+
+    /// Fields added after v0.1 fall back to their defaults, so older settings still load.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        db = try c.decodeIfPresent(Double.self, forKey: .db) ?? 0
+        pan = try c.decodeIfPresent(Double.self, forKey: .pan) ?? 0
+        muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? false
+        solo = try c.decodeIfPresent(Bool.self, forKey: .solo) ?? false
+        toA = try c.decodeIfPresent(Bool.self, forKey: .toA) ?? true
+        toB = try c.decodeIfPresent(Bool.self, forKey: .toB) ?? false
+        mono = try c.decodeIfPresent(Bool.self, forKey: .mono) ?? true
+        slot = try c.decodeIfPresent(Int.self, forKey: .slot) ?? 0
+        // Effects saved by a version with different settings start over instead of losing the strip.
+        fx = (try? c.decodeIfPresent(FX.self, forKey: .fx)) ?? FX()
+    }
 }
 
 struct Candidate: Identifiable, Hashable {
     let id: String
     let name: String
     let playing: Bool
+}
+
+/// A saved mixer setup: the strips with their levels, pans, mutes and routing, plus the masters
+/// and sidetone. Devices are left out, so a scene works whatever is plugged in.
+struct MixScene: Codable, Equatable {
+    var name: String
+    var channels: [Channel]
+    var masterDb: Double
+    var masterBDb: Double
+    var sidetone: Bool
+    var sidetoneDb: Double
+    var masterFX: FX?
+    var masterBFX: FX?
+}
+
+/// What the effects in open editors are doing, refreshed with the meters.
+final class FXActivity: ObservableObject {
+    /// Editor key → compressor reduction (dB), gate gain, ducker gain.
+    @Published var values: [String: SIMD3<Float>] = [:]
 }
 
 /// Meter levels live apart from the mixer so 30 updates a second only redraw the meters.
@@ -61,48 +119,120 @@ final class Meters: ObservableObject {
 @MainActor
 final class Mixer: ObservableObject {
     static let systemDefault = ""
+    static let off = ""
 
     @Published var channels: [Channel] = [] { didSet { if channels != oldValue { saveChannels(); pushGains(); scheduleSync(0) } } }
     @Published var masterDb: Double { didSet { defaults.set(masterDb, forKey: "masterDb"); pushGains() } }
     @Published var masterMuted = false { didSet { pushGains() } }
-    @Published var outputUID: String { didSet { defaults.set(outputUID, forKey: "outputUID"); rememberOutputName(); scheduleSync(0) } }
+    @Published var masterBDb: Double { didSet { defaults.set(masterBDb, forKey: "masterBDb"); pushGains() } }
+    @Published var masterBMuted = false { didSet { pushGains() } }
+    @Published var masterFX = FX() { didSet { saveFX(masterFX, "masterFX"); pushGains() } }
+    @Published var masterBFX = FX() { didSet { saveFX(masterBFX, "masterBFX"); pushGains() } }
+    @Published var outputUID: String { didSet { defaults.set(outputUID, forKey: "outputUID"); rememberNames(); scheduleSync(0) } }
+    /// A second output with its own mix (bus B), for a recorder or a monitor. Empty means off.
+    @Published var secondUID: String {
+        didSet { defaults.set(secondUID, forKey: "secondUID"); rememberNames(); pushGains(); scheduleSync(0) }
+    }
+    @Published var limiter: Bool { didSet { defaults.set(limiter, forKey: "limiter"); pushGains() } }
     @Published var bypass = false { didSet { scheduleSync(0) } }
+    /// Sidetone: your own microphone, fed into the main mix so you can hear yourself.
+    @Published var sidetone: Bool {
+        didSet {
+            defaults.set(sidetone, forKey: "sidetone")
+            askForMicrophone()
+            scheduleSync(0)
+        }
+    }
+    @Published var sidetoneDb: Double { didSet { defaults.set(sidetoneDb, forKey: "sidetoneDb"); pushGains() } }
+    /// Which microphone sidetone uses. Empty follows the system's input device.
+    @Published var sidetoneMic: String { didSet { defaults.set(sidetoneMic, forKey: "sidetoneMic"); rememberNames(); scheduleSync(0) } }
+    static let sidetoneLevels: [Double] = [6, 0, -6, -12, -18, -24, -30]
 
-    @Published private(set) var devices: [OutputDevice] = []
+    @Published private(set) var scenes: [MixScene] = []
+    @Published var sceneName = ""
+    /// Keep running from the menu bar when the window is closed.
+    @Published var menuBar: Bool { didSet { defaults.set(menuBar, forKey: "menuBar") } }
+
+    @Published private(set) var devices: [AudioDevice] = []
+    /// The Submix Mic driver's device, when it is installed and loaded.
+    @Published private(set) var virtualMic: AudioDevice?
+    /// True while the driver is being installed or removed. The engine is stopped meanwhile.
+    @Published private(set) var micBusy = false
+    @Published private(set) var micError = ""
+    @Published private(set) var inputs: [AudioDevice] = []
     @Published private(set) var candidates: [Candidate] = []
     @Published private(set) var live: Set<String> = []
     @Published private(set) var permission = CapturePermission.status
+    @Published private(set) var micPermission = AVCaptureDevice.authorizationStatus(for: .audio)
     @Published private(set) var status = ""
 
     let meters = Meters()
+    let fxActivity = FXActivity()
+    /// Keys of the effect editors that are open, so only their activity is read.
+    var fxOpen: Set<String> = []
+    static let masterKey = "master:A", masterBKey = "master:B"
     private let engine = MixEngine()
     private let defaults = UserDefaults.standard
     private var syncPending = false
     private var timers: [Timer] = []
 
+    var secondOn: Bool { secondUID != Self.off }
+    var hasInputs: Bool { channels.contains { $0.isInput } }
+    private var wantsMic: Bool { sidetone || hasInputs }
+
     init() {
         masterDb = defaults.object(forKey: "masterDb") as? Double ?? 0
+        masterBDb = defaults.object(forKey: "masterBDb") as? Double ?? 0
         outputUID = defaults.string(forKey: "outputUID") ?? Self.systemDefault
+        secondUID = defaults.string(forKey: "secondUID") ?? Self.off
+        limiter = defaults.object(forKey: "limiter") as? Bool ?? true
+        sidetone = defaults.bool(forKey: "sidetone")
+        sidetoneDb = defaults.object(forKey: "sidetoneDb") as? Double ?? -12
+        sidetoneMic = defaults.string(forKey: "sidetoneMic") ?? Self.systemDefault
+        menuBar = defaults.bool(forKey: "menuBar")
         if let data = defaults.data(forKey: "channels"),
            var saved = try? JSONDecoder().decode([Channel].self, from: data) {
             saved = Array(saved.prefix(MixEngine.maxSlots))
             for i in saved.indices { saved[i].slot = i }
             channels = saved
         }
+        for (key, path) in [("masterFX", \Mixer.masterFX), ("masterBFX", \Mixer.masterBFX)] {
+            if let data = defaults.data(forKey: key), let saved = try? JSONDecoder().decode(FX.self, from: data) {
+                self[keyPath: path] = saved
+            }
+        }
+        if let data = defaults.data(forKey: "scenes"),
+           let saved = try? JSONDecoder().decode([MixScene].self, from: data) {
+            scenes = saved
+        }
         pushGains()
         listen()
         sync()
-        if !channels.isEmpty { askIfUndecided() }
+        if channels.contains(where: { !$0.isInput }) { askIfUndecided() }
+        askForMicrophone()
     }
 
     // MARK: Channels
 
     func add(_ c: Candidate) {
-        guard !channels.contains(where: { $0.id == c.id }), channels.count < MixEngine.maxSlots else { return }
-        let used = Set(channels.map(\.slot))
-        let slot = (0..<MixEngine.maxSlots).first { !used.contains($0) } ?? 0
-        channels.append(Channel(id: c.id, name: c.name, slot: slot))
+        addChannel(id: c.id, name: c.name)
         askIfUndecided()
+    }
+
+    /// A hardware input as a strip.
+    func add(input d: AudioDevice) {
+        addChannel(id: Channel.inputPrefix + d.uid, name: d.name)
+        askForMicrophone()
+    }
+
+    private func addChannel(id: String, name: String) {
+        guard !channels.contains(where: { $0.id == id }), let slot = freeSlot(in: channels) else { return }
+        channels.append(Channel(id: id, name: name, slot: slot))
+    }
+
+    private func freeSlot(in list: [Channel]) -> Int? {
+        let used = Set(list.map(\.slot))
+        return (0..<MixEngine.maxSlots).first { !used.contains($0) }
     }
 
     func remove(_ id: String) { channels.removeAll { $0.id == id } }
@@ -113,6 +243,12 @@ final class Mixer: ObservableObject {
             set: { new in if let i = self.channels.firstIndex(where: { $0.id == id }) { self.channels[i] = new } })
     }
 
+    /// Input devices that aren't strips yet.
+    var inputCandidates: [AudioDevice] {
+        let mine = Set(channels.compactMap(\.inputUID))
+        return inputs.filter { !mine.contains($0.uid) }
+    }
+
     private func saveChannels() {
         if let data = try? JSONEncoder().encode(channels) { defaults.set(data, forKey: "channels") }
     }
@@ -121,28 +257,177 @@ final class Mixer: ObservableObject {
         let anySolo = channels.contains { $0.solo }
         for c in channels {
             let audible = !c.muted && (!anySolo || c.solo)
-            engine.setGain(slot: c.slot, audible ? Taper.linear(c.db) : 0)
+            let g = audible ? Taper.linear(c.db) : 0
+            // Balance law: centre is unity on both sides, panning turns the far side down.
+            engine.setSource(slot: c.slot,
+                             left: g * Float(c.pan > 0 ? 1 - c.pan : 1),
+                             right: g * Float(c.pan < 0 ? 1 + c.pan : 1),
+                             toA: secondOn ? c.toA : true, toB: secondOn && c.toB,
+                             mono: c.isInput && c.mono ? .first : .stereo)
         }
-        engine.setGain(slot: MixEngine.masterSlot, masterMuted ? 0 : Taper.linear(masterDb))
+        // Effects. A strip that another one ducks from has its level tracked.
+        let triggers = Set(channels.filter { $0.fx.duckOn }.map(\.fx.duckSource))
+        for c in channels {
+            let source = channels.first { $0.id == c.fx.duckSource && $0.id != c.id }
+            engine.setFX(slot: c.slot, c.fx.params(duckSlot: source?.slot ?? -1, isTrigger: triggers.contains(c.id)))
+        }
+        engine.setFX(slot: MixEngine.masterSlot, masterFX.params(duckSlot: -1, isTrigger: false))
+        engine.setFX(slot: MixEngine.masterBSlot, masterBFX.params(duckSlot: -1, isTrigger: false))
+
+        let side = Taper.linear(sidetoneDb)
+        engine.setSource(slot: MixEngine.micSlot, left: side, right: side, toA: true, toB: false, mono: .average)
+        engine.setMaster(slot: MixEngine.masterSlot, masterMuted ? 0 : Taper.linear(masterDb))
+        engine.setMaster(slot: MixEngine.masterBSlot, masterBMuted ? 0 : Taper.linear(masterBDb))
+        engine.setLimiter(limiter)
     }
 
-    // MARK: Output
+    // MARK: Effects
+
+    /// An editor is opened for a key: a channel ID, or one of the master keys.
+    func fxBinding(_ key: String) -> Binding<FX> {
+        switch key {
+        case Self.masterKey: return Binding(get: { self.masterFX }, set: { self.masterFX = $0 })
+        case Self.masterBKey: return Binding(get: { self.masterBFX }, set: { self.masterBFX = $0 })
+        default:
+            return Binding(
+                get: { self.channels.first { $0.id == key }?.fx ?? FX() },
+                set: { new in if let i = self.channels.firstIndex(where: { $0.id == key }) { self.channels[i].fx = new } })
+        }
+    }
+
+    /// Nil once the channel is gone.
+    func fxTitle(_ key: String) -> String? {
+        switch key {
+        case Self.masterKey: return secondOn ? "Master A" : "Master"
+        case Self.masterBKey: return "Master B"
+        default: return channels.first { $0.id == key }?.name
+        }
+    }
+
+    private func fxSlot(_ key: String) -> Int? {
+        switch key {
+        case Self.masterKey: return MixEngine.masterSlot
+        case Self.masterBKey: return MixEngine.masterBSlot
+        default: return channels.first { $0.id == key }?.slot
+        }
+    }
+
+    private func saveFX(_ fx: FX, _ key: String) {
+        if let data = try? JSONEncoder().encode(fx) { defaults.set(data, forKey: key) }
+    }
+
+    // MARK: Devices
 
     /// Popup entries: system default, every connected output, and the saved one if it's away.
-    var outputOptions: [String] {
-        var o = [Self.systemDefault] + devices.map(\.uid)
-        if !o.contains(outputUID) { o.append(outputUID) }
+    var outputOptions: [String] { options(first: Self.systemDefault, devices, saved: outputUID) }
+    var secondOptions: [String] { options(first: Self.off, secondDevices, saved: secondUID) }
+    private var secondDevices: [AudioDevice] { devices + (virtualMic.map { [$0] } ?? []) }
+    var micOptions: [String] { options(first: Self.systemDefault, inputs, saved: sidetoneMic) }
+
+    func outputTitle(_ uid: String) -> String { title(uid, first: "System Default", devices, key: "outputName") }
+    func secondTitle(_ uid: String) -> String { title(uid, first: "Off", secondDevices, key: "secondName") }
+    func micTitle(_ uid: String) -> String { title(uid, first: "System Default", inputs, key: "sidetoneMicName") }
+
+    private func options(first: String, _ list: [AudioDevice], saved: String) -> [String] {
+        var o = [first] + list.map(\.uid)
+        if !o.contains(saved) { o.append(saved) }
         return o
     }
 
-    func outputTitle(_ uid: String) -> String {
-        if uid == Self.systemDefault { return "System Default" }
-        if let d = devices.first(where: { $0.uid == uid }) { return d.name }
-        return (defaults.string(forKey: "outputName") ?? "Saved output") + " (not connected)"
+    private func title(_ uid: String, first: String, _ list: [AudioDevice], key: String) -> String {
+        if uid.isEmpty { return first }
+        if let d = list.first(where: { $0.uid == uid }) { return Self.clip(d.name) }
+        return Self.clip(defaults.string(forKey: key) ?? "Saved device") + " (not connected)"
     }
 
-    private func rememberOutputName() {
-        if let d = devices.first(where: { $0.uid == outputUID }) { defaults.set(d.name, forKey: "outputName") }
+    private static func clip(_ s: String) -> String { s.count > 26 ? s.prefix(25) + "…" : s }
+
+    /// Device names are kept so a popup can still name a device that has been unplugged.
+    private func rememberNames() {
+        for (uid, list, key) in [(outputUID, devices, "outputName"), (secondUID, secondDevices, "secondName"),
+                                 (sidetoneMic, inputs, "sidetoneMicName")] {
+            if let d = list.first(where: { $0.uid == uid }) { defaults.set(d.name, forKey: key) }
+        }
+    }
+
+    // MARK: Virtual microphone
+
+    /// Installs or removes the Submix Mic driver. That restarts the Mac's audio service, which
+    /// cuts Submix off from it, so Submix stops mixing first and reopens itself afterwards.
+    func changeVirtualMic(install: Bool) {
+        guard !micBusy else { return }
+        micBusy = true
+        micError = ""
+        sync()
+        VirtualMic.change(install: install) { [weak self] error in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let error {
+                    self.micBusy = false
+                    self.micError = error
+                    self.sync()
+                    return
+                }
+                // Installed: make it the second output, ready for strips to send to with B.
+                if install, !self.secondOn { self.defaults.set(VirtualMic.uid, forKey: "secondUID") }
+                if !install, self.secondUID == VirtualMic.uid { self.defaults.set(Self.off, forKey: "secondUID") }
+                self.shutdown()
+                let relaunch = Process()
+                relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+                relaunch.arguments = ["-c", "sleep 2; open \"$0\"", Bundle.main.bundlePath]
+                try? relaunch.run()
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    // MARK: Scenes
+
+    /// Saves the current setup under the name in the field, replacing a scene of the same name.
+    func saveScene() {
+        let name = sceneName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return }
+        let scene = MixScene(name: name, channels: channels, masterDb: masterDb, masterBDb: masterBDb,
+                             sidetone: sidetone, sidetoneDb: sidetoneDb, masterFX: masterFX, masterBFX: masterBFX)
+        if let i = scenes.firstIndex(where: { $0.name == name }) { scenes[i] = scene } else { scenes.append(scene) }
+        sceneName = name
+        saveScenes()
+    }
+
+    func recall(_ name: String) {
+        guard let scene = scenes.first(where: { $0.name == name }) else { return }
+        // Strips that are already up keep their engine slot, so their audio carries on unbroken.
+        var next: [Channel] = []
+        for var c in scene.channels.prefix(MixEngine.maxSlots) {
+            c.slot = channels.first { $0.id == c.id }?.slot ?? -1
+            next.append(c)
+        }
+        var used = Set(next.map(\.slot))
+        for i in next.indices where next[i].slot < 0 {
+            let slot = (0..<MixEngine.maxSlots).first { !used.contains($0) } ?? 0
+            next[i].slot = slot
+            used.insert(slot)
+        }
+        channels = next
+        masterDb = scene.masterDb
+        masterBDb = scene.masterBDb
+        sidetoneDb = scene.sidetoneDb
+        if let fx = scene.masterFX { masterFX = fx }
+        if let fx = scene.masterBFX { masterBFX = fx }
+        if sidetone != scene.sidetone { sidetone = scene.sidetone }
+        sceneName = name
+        if next.contains(where: { !$0.isInput }) { askIfUndecided() }
+        askForMicrophone()
+    }
+
+    func deleteScene() {
+        scenes.removeAll { $0.name == sceneName }
+        sceneName = ""
+        saveScenes()
+    }
+
+    private func saveScenes() {
+        if let data = try? JSONEncoder().encode(scenes) { defaults.set(data, forKey: "scenes") }
     }
 
     // MARK: Permission
@@ -162,11 +447,23 @@ final class Mixer: ObservableObject {
         }
     }
 
+    /// Asks for the microphone the first time sidetone or an input strip needs it.
+    private func askForMicrophone() {
+        guard wantsMic, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined, !debugLogging else { return }
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.sync() } }
+        }
+    }
+
+    func openMicrophoneSettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+    }
+
     // MARK: Keeping the engine in step
 
     private func listen() {
         for selector in [kAudioHardwarePropertyProcessObjectList, kAudioHardwarePropertyDevices,
-                         kAudioHardwarePropertyDefaultOutputDevice] {
+                         kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultInputDevice] {
             var a = propertyAddress(selector)
             AudioObjectAddPropertyListenerBlock(systemObject, &a, .main) { [weak self] _, _ in
                 MainActor.assumeIsolated { self?.scheduleSync(0.2) }
@@ -196,9 +493,20 @@ final class Mixer: ObservableObject {
     func sync() {
         let perm = CapturePermission.status
         if perm != permission { permission = perm }
+        let micPerm = AVCaptureDevice.authorizationStatus(for: .audio)
+        if micPerm != micPermission { micPermission = micPerm }
 
-        let found = CA.outputDevices()
-        if found != devices { devices = found; rememberOutputName() }
+        // The virtual mic is only ever a second output: never the main one, never a source.
+        let outputs = CA.outputDevices()
+        let found = outputs.filter { $0.uid != VirtualMic.uid }
+        let foundInputs = CA.inputDevices().filter { $0.uid != VirtualMic.uid }
+        let foundMic = outputs.first { $0.uid == VirtualMic.uid }
+        if found != devices || foundInputs != inputs || foundMic != virtualMic {
+            devices = found
+            inputs = foundInputs
+            virtualMic = foundMic
+            rememberNames()
+        }
 
         let audio = CA.audioByApp()
         let mine = Set(channels.map(\.id))
@@ -217,40 +525,70 @@ final class Mixer: ObservableObject {
 
         let target = outputUID == Self.systemDefault ? CA.defaultOutputUID() : outputUID
         let connected = target.flatMap { t in found.first { $0.uid == t } }
-        var desired: [Int: [AudioObjectID]] = [:]
+        let second = secondOn ? outputs.first { $0.uid == secondUID && $0.uid != connected?.uid } : nil
+        let micUID = sidetoneMic == Self.systemDefault ? CA.defaultInputUID() : sidetoneMic
+        let mic = sidetone && micPerm == .authorized ? foundInputs.first { $0.uid == micUID } : nil
+
+        var plan = MixPlan(output: connected?.uid ?? "", second: second?.uid, lowLatency: mic != nil)
         var names: [Int: String] = [:]
         for c in channels {
-            desired[c.slot] = audio[c.id]?.objects ?? []
             names[c.slot] = c.name
+            if let uid = c.inputUID {
+                if micPerm == .authorized, foundInputs.contains(where: { $0.uid == uid }) { plan.inputs[c.slot] = uid }
+            } else if perm == .granted {
+                plan.apps[c.slot] = audio[c.id]?.objects ?? []
+            }
         }
-        engine.apply(desired: desired, names: names, outputUID: connected?.uid,
-                     enabled: !bypass && perm == .granted)
+        if let mic { plan.inputs[MixEngine.micSlot] = mic.uid }
+        engine.apply(bypass || micBusy || connected == nil ? nil : plan, names: names)
 
         let liveSlots = engine.liveSlots
         let nowLive = Set(channels.filter { liveSlots.contains($0.slot) }.map(\.id))
         if nowLive != live { live = nowLive }
+        let micLive = liveSlots.contains(MixEngine.micSlot)
 
+        let hasApps = channels.contains { !$0.isInput }
         let text: String
-        if let e = engine.lastError { text = e }
-        else if perm != .granted, !channels.isEmpty { text = "Needs permission to hear other apps." }
+        if micBusy { text = "Waiting for the virtual microphone…" }
+        else if !micError.isEmpty { text = "Virtual microphone: \(micError)" }
+        else if let e = engine.lastError { text = e }
+        else if perm != .granted, hasApps { text = "Needs permission to hear other apps." }
         else if bypass { text = "Bypassed. Apps play as normal." }
-        else if channels.isEmpty { text = "Add an app to start mixing." }
+        else if wantsMic, micPerm != .authorized { text = "Needs permission to use the microphone." }
+        else if channels.isEmpty, !sidetone { text = "Add an app or an input to start mixing." }
         else if connected == nil { text = "Output not connected. Apps play as normal." }
+        else if sidetone, mic == nil { text = "No microphone found for sidetone." }
         else if !engine.isRunning { text = "Waiting for an app to make sound." }
-        else { text = "Mixing \(nowLive.count) app\(nowLive.count == 1 ? "" : "s") to \(connected!.name)." }
+        else {
+            let n = nowLive.count
+            var to = Self.clip(connected!.name)
+            if let second { to += " and " + Self.clip(second.name) }
+            else if secondOn { to += " (second output not connected)" }
+            if n == 0 { text = "Sidetone from \(mic?.name ?? "mic") to \(to)." }
+            else { text = "Mixing \(n) source\(n == 1 ? "" : "s")\(micLive ? " + sidetone" : "") to \(to)." }
+        }
         if text != status { status = text }
     }
 
     private func readMeters() {
         var next: [Int: SIMD2<Float>] = [:]
         var active = false
-        for slot in channels.map(\.slot) + [MixEngine.masterSlot] {
+        for slot in channels.map(\.slot) + [MixEngine.masterSlot, MixEngine.masterBSlot, MixEngine.micSlot] {
             let (l, r) = engine.takePeak(slot: slot)
             let old = meters.levels[slot] ?? .zero
             let v = SIMD2(max(l, old.x * 0.82), max(r, old.y * 0.82))
             if v.x > 0.0001 || v.y > 0.0001 { next[slot] = v; active = true }
         }
         if active || !meters.levels.isEmpty { meters.levels = next }
+
+        guard !fxOpen.isEmpty else { return }
+        var activity: [String: SIMD3<Float>] = [:]
+        for key in fxOpen {
+            guard let slot = fxSlot(key) else { continue }
+            let a = engine.fxActivity(slot: slot)
+            activity[key] = SIMD3(a.reduction, a.gate, a.duck)
+        }
+        if activity != fxActivity.values { fxActivity.values = activity }
     }
 
     func shutdown() {

@@ -279,16 +279,19 @@ struct CloseBoxStyle: ButtonStyle {
 /// Classic window frame: title bar, 1px border and 1px drop shadow.
 struct ClassicWindowFrame<Content: View>: View {
     let title: String
+    let onClose: () -> Void
     let content: Content
 
-    init(_ title: String, @ViewBuilder content: () -> Content) {
+    /// The close box quits unless the app passes its own action.
+    init(_ title: String, onClose: @escaping () -> Void = { NSApp.terminate(nil) }, @ViewBuilder content: () -> Content) {
         self.title = title
+        self.onClose = onClose
         self.content = content()
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            TitleBar(title: title) { NSApp.terminate(nil) }
+            TitleBar(title: title, onClose: onClose)
             content.foregroundStyle(ink)
         }
         .background(paper)
