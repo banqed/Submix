@@ -6,15 +6,18 @@ _Last updated 2026-11-22._
 A per-app audio mixer for macOS. Each app you add (Discord, Spotify, a browser) or hardware input (a mic, a line-in) gets a channel strip with a fader, pan, meter, Mute and Solo. Submix sums them and plays the mix to one output device, for example AirPods, and optionally a second mix (bus B) to a second device. Same 1-bit Mac System 4 look as AutoClicker, Lookout and Relabel (`~/Documents/dev/…`).
 
 ## Current state
-- **v0.5.0** (set in `build.sh`). None of v0.2.0 (Sidetone), v0.3.0, v0.4.0 or v0.5.0 is committed; GitHub still has v0.1.0: https://github.com/banqed/Submix (branch `main`, no tags or releases).
+- **v0.6.0** (set in `build.sh`), committed and pushed 2026-11-22: https://github.com/banqed/Submix (branch `main`, no tags or releases). The user sometimes edits the README on GitHub, so fetch and rebase before pushing.
+- v0.6.0 (2026-11-22) gave the virtual mic its own bus (a Mic box on each strip and a Mic Out master), so the second output is free again.
 - v0.3.0 (2026-11-21) added: input strips, pan, a second output with per-strip A/B routing, the master limiter, a sidetone mic picker and meter, scenes, menu bar mode, and in-place tap updates.
 - v0.4.0 (2026-11-21) added the effects: gate, EQ, compressor, ducker, voice changer, delay and reverb on every strip and both masters, with an editor window per strip. The user chose built-in effects over real VST/AU plugins or hosting third-party ones.
 - v0.5.0 (2026-11-22) added the virtual microphone: the "Submix Mic" driver (`Driver/`), bundled in the app, with Install… and Remove… in the Output box.
-- **The driver is installed on this Mac** (`/Library/Audio/Plug-Ins/HAL/SubmixMic.driver`, 2026-11-22, with the user's go-ahead), and the user's Second output is set to Submix Mic.
+- **The driver is installed on this Mac** (`/Library/Audio/Plug-Ins/HAL/SubmixMic.driver`, 2026-11-22, with the user's go-ahead), and it is fed by the mic bus.
 - **Verified by Claude (v0.5.0):**
   - Driver loaded in a test program: properties, the clock, and 400 cycles of loopback across the ring's wrap with no mismatches; a region read twice is silent the second time.
   - Installed for real: macOS lists Submix Mic as a 2-in, 2-out virtual device. A quiet tone sent only to bus B came out of the mic's input at the same level for a separate reader, left only when panned left, steady over several seconds, and silent once the engine stopped. Nothing reached the speakers.
   - Output box row by screenshot in a test copy.
+- **Verified by Claude (v0.6.0):** with the installed driver and a separate reader on Submix Mic: a tone sent to the mic bus only reached the mic and not bus A; sent to A only, the mic stayed silent; sent to both, both had it; the Mic Out fader at −6 dB halved the mic's level; with no strip sending, the driver was left out of the device. A test copy with v0.5 settings (Second = Submix Mic, a strip on B) came up with Second off and that strip on Mic.
+- **Not yet verified (v0.6.0):** the window with the Mic box and Mic Out strip has not been seen (the screen was locked, so no screenshot).
 - **Not yet verified (v0.5.0):** Discord (or any app) actually using Submix Mic; the Install… and Remove… buttons in the app (the install was run from a terminal with the same command); the automatic reopen afterwards.
 - Commits use the `banqed` account with the GitHub no-reply email, set in this repo's local git config.
 - **Sidetone:** the user tried it by ear and said it was fine (2026-11-21).
@@ -40,7 +43,7 @@ Submix needs **System Audio Recording** permission (System Settings → Privacy 
 
 `SUBMIX_DEBUG=1 ./Submix.app/Contents/MacOS/Submix` logs taps and stream formats to stderr and suppresses the permission prompt.
 
-Settings are in `UserDefaults` (`com.banqed.submix`): `channels` and `scenes` (JSON), `masterFX` and `masterBFX` (JSON), `masterDb`, `masterBDb`, `outputUID`, `secondUID`, `limiter`, `sidetone`, `sidetoneDb`, `sidetoneMic`, `menuBar`, and the remembered device names `outputName`, `secondName`, `sidetoneMicName`.
+Settings are in `UserDefaults` (`com.banqed.submix`): `channels` and `scenes` (JSON), `masterFX`, `masterBFX` and `micFX` (JSON), `masterDb`, `masterBDb`, `micDb`, `outputUID`, `secondUID`, `limiter`, `sidetone`, `sidetoneDb`, `sidetoneMic`, `menuBar`, and the remembered device names `outputName`, `secondName`, `sidetoneMicName`.
 
 To try things without touching the real settings, copy `Submix.app`, change its `CFBundleIdentifier`, re-sign it ad hoc and run it with `SUBMIX_DEBUG=1`. It then has its own defaults domain.
 
@@ -58,16 +61,16 @@ To try things without touching the real settings, copy `Submix.app`, change its 
 | `App.swift` | Window setup, menu bar item; `applicationWillTerminate` tears the engine down |
 
 ## How it works
-- **Virtual microphone:** `Driver/SubmixMic.c` is a Core Audio server plug-in (one C file, no dependencies) that publishes one device, "Submix Mic" (UID `SubmixMic_UID`), fixed at 48 kHz stereo float. What is written to its output is stored in a ring at its sample time and read back by its input, then wiped, so the mic is silent when nothing plays into it. It can be the default input but never the default output. `build.sh` compiles it universal, puts `SubmixMic.driver` in the app's Resources and signs it. In Submix it is only ever offered as the Second output: it is filtered out of the Main popup, the Add Channel inputs and the sidetone mics. So the virtual mic *is* bus B: tick B on the strips that should go to it, and their effects (voice changer included) go with them.
-- **Installing:** `VirtualMic.change` runs one shell line as administrator: copy the driver to `/Library/Audio/Plug-Ins/HAL`, make it root-owned, restart `coreaudiod`. Submix stops its engine first, and on success sets Second to Submix Mic (if it was Off), then quits and reopens itself two seconds later, because the audio service restart cuts a running app off. Remove… is the same without the copy.
+- **Virtual microphone:** `Driver/SubmixMic.c` is a Core Audio server plug-in (one C file, no dependencies) that publishes one device, "Submix Mic" (UID `SubmixMic_UID`), fixed at 48 kHz stereo float. What is written to its output is stored in a ring at its sample time and read back by its input, then wiped, so the mic is silent when nothing plays into it. It can be the default input but never the default output. `build.sh` compiles it universal, puts `SubmixMic.driver` in the app's Resources and signs it. In Submix it is never offered as a device to pick: it is filtered out of the Main and Second popups, the Add Channel inputs and the sidetone mics. It is fed by its own bus, the mic bus: tick Mic on the strips that should go to it, and their effects (voice changer included) go with them.
+- **Installing:** `VirtualMic.change` runs one shell line as administrator: copy the driver to `/Library/Audio/Plug-Ins/HAL`, make it root-owned, restart `coreaudiod`. Submix stops its engine first, and on success quits and reopens itself two seconds later, because the audio service restart cuts a running app off. Remove… is the same without the copy.
 - **Taps:** one `CATapDescription(stereoMixdownOfProcesses:)` per app channel, private, with `muteBehavior = .mutedWhenTapped`. The app is silenced on its normal output only while Submix is reading it, so quitting, Bypass, or a missing output device hands every app straight back to normal playback.
-- **One aggregate device:** the main output (main sub-device, clock source), the second output, every input device (all drift-compensated) and every tap go into a private aggregate device. A single IO block reads all sources and writes both mixes, so there is no ring buffer and no extra latency beyond the device's own. Core Audio resamples everything to the main output's rate.
-- **Buffer layout:** buffers arrive grouped by sub-device in list order (main output, second output, input devices sorted by UID), and a device used twice appears once. `startIO` adds up each device's stream counts to find where a device's buffers start. Taps are the last input buffers; where they begin is read back from the aggregate itself.
+- **One aggregate device:** the main output (main sub-device, clock source), the second output, the virtual mic, every input device (all drift-compensated) and every tap go into a private aggregate device. A single IO block reads all sources and writes both mixes, so there is no ring buffer and no extra latency beyond the device's own. Core Audio resamples everything to the main output's rate.
+- **Buffer layout:** buffers arrive grouped by sub-device in list order (main output, second output, virtual mic, input devices sorted by UID), and a device used twice appears once. `startIO` adds up each device's stream counts to find where a device's buffers start. Taps are the last input buffers; where they begin is read back from the aggregate itself.
 - **Plan:** `Mixer.sync()` builds a `MixPlan` (app taps, input devices, the two outputs, low-latency flag) and `MixEngine.apply` makes the graph match it. Equal plans do nothing. A failed attempt is retried after 10 seconds, not on every sync.
 - **In-place tap updates:** when only the taps differ, `updateTaps` sets `kAudioAggregateDevicePropertyTapList` on the running aggregate and switches drift compensation on for the new sub-taps, so inputs and the other apps keep playing. If the device refuses, it falls back to a full rebuild. A change to outputs, inputs or the low-latency flag always rebuilds (a few ms of dropout).
 - **Render callback** (`MixEngine.render`): only raw pointers, no locks or allocation. It reads a `RenderContext` through one pointer that is swapped whenever the layout changes; the old one is freed a second later. If the buffer count doesn't match the context (the device is mid-change), taps are skipped for that cycle.
 - **Source path:** each source is laid out as plain left and right in a scratch buffer, run through its effects, then mixed into the buses with its gains.
-- **Per-slot state** is 12 floats in one shared buffer: target and current gain for left, right, send A and send B, two peaks, the mono mode, and (masters only) the limiter gain. The UI writes targets and reads-and-clears peaks. Everything ramps across each buffer.
+- **Per-slot state** is 14 floats in one shared buffer: target and current gain for left, right, send A, send B and the mic send, two peaks, the mono mode, and (masters only) the limiter gain. The UI writes targets and reads-and-clears peaks. Everything ramps across each buffer.
 - **Effects:** each slot (strips and both masters) has a fixed chain: gate, EQ, compressor, voice, delay, reverb, ducker. A strip's chain runs before its fader; a master's runs on the bus before the master fader and limiter. `Channel.fx` holds the settings in editor units; `Mixer.pushGains` converts them with `FX.params` and hands them to `MixEngine.setFX`, which allocates any buffer a newly enabled effect needs on the main thread and bumps a version number. The callback notices the version (or a new sample rate) and recomputes coefficients itself. Buffers are sized for up to 192 kHz and are never freed or resized.
   - *Gate:* opens in 2 ms, holds 80 ms, closes at the release time.
   - *EQ:* low cut (12 dB/oct), low shelf at 120 Hz, mid peak (Q 1) with a frequency, high shelf at 6 kHz. Cookbook biquads.
@@ -77,7 +80,7 @@ To try things without touching the real settings, copy `Submix.app`, change its 
   - *Reverb:* Freeverb (8 combs and 4 allpasses per side).
   - *Ducker:* turns this strip down while the strip picked under "When … plays" is above the threshold. The trigger's level is read after its compressor and before its fader, so a muted or unrouted strip (your mic) still triggers. It reads the level from this cycle or the last, so it can react one buffer late.
 - **Pan** is a balance law: centre is unity on both sides and panning turns the far side down.
-- **Buses:** A is the main output, B the second. Each strip's A and B boxes are its sends. With no second output chosen, everything goes to A whatever the boxes say. Each bus has its own master slot, meter and limiter.
+- **Buses:** A is the main output, B the second, and the mic bus feeds the virtual microphone. Each strip's A, B and Mic boxes are its sends. The B box shows while a second output is chosen and the Mic box while the driver is installed; with neither, everything goes to A whatever the boxes say. Each bus has its own master slot (Master A, Master B, Mic Out), meter, effects and limiter. The driver is only added to the aggregate while some strip has Mic ticked, so ticking the first one or unticking the last rebuilds the device.
 - **Limiter:** per bus, after the master fader. When the level would pass −1 dBFS the gain drops at once to hold it there, then recovers with a 150 ms time constant. There is no look-ahead, so no added delay. A hard ±1 ceiling follows, and is all that's left when the Limiter box is off. Master meters read before the limiter, so they still show overs.
 - **Input strips:** channel IDs starting `input:` hold a device UID. The strip reads that device's first stream: Mono on plays channel 1 on both sides, Mono off plays channels 1 and 2 as left and right. Needs Microphone permission.
 - **Sidetone:** an input source in its own slot (`micSlot`), from the mic picked beside the checkbox (or the system input), averaged to mono, sent to bus A only at the popup's level. While it's on, the IO buffer is 128 frames to keep the delay short. Bypass turns it off too.
@@ -94,9 +97,8 @@ To try things without touching the real settings, copy `Submix.app`, change its 
 - **Sidetone over Bluetooth:** AirPods add a noticeable delay, so your voice comes back as an echo, and using the AirPods mic forces 24 kHz call mode. Sidetone suits wired headphones. With speakers it feeds back.
 - A process launched from a terminal counts as that terminal app (that's how the test tone was routed).
 - When an app's set of audio processes changes (a new browser tab starts playing), its tap is recreated. That app can click; the others no longer do.
-- For a call to hear the voice changer: add your real mic as an input strip, untick A and tick B on it, and choose Submix Mic as the microphone in the call app. The strip's Mute must be off.
-- The virtual mic uses the one second output, so a recorder and the mic can't both be bus B at once.
-- If Discord is a strip routed to B while Discord listens to Submix Mic, the people on the call hear themselves back.
+- For a call to hear the voice changer: add your real mic as an input strip, untick A and tick Mic on it, and choose Submix Mic as the microphone in the call app. The strip's Mute must be off.
+- If Discord is a strip with Mic ticked while Discord listens to Submix Mic, the people on the call hear themselves back.
 - After a rebuild the installed driver is the old one until Install… is run again (Remove… first is not needed).
 - To remove the driver by hand: `sudo rm -rf /Library/Audio/Plug-Ins/HAL/SubmixMic.driver && sudo killall coreaudiod`.
 - An input strip with speakers as the output feeds back, the same as sidetone.
@@ -107,7 +109,6 @@ To try things without touching the real settings, copy `Submix.app`, change its 
 - Running the binary directly from a terminal makes TCC judge the terminal, not Submix. Use `open Submix.app` to test the real permission flow.
 
 ## Ideas not done
-- The virtual mic as its own bus, so a real second output and the mic can be used together
 - Other sample rates for the virtual mic (it is fixed at 48 kHz; Core Audio converts)
 - More effects (chorus, distortion, de-esser), reordering the chain, effect presets, an EQ curve display
 - Several ducker triggers per strip; effects on sidetone

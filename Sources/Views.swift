@@ -23,7 +23,8 @@ struct ContentView: View {
                 }
                 HStack(alignment: .top, spacing: 8) {
                     ForEach(m.channels) { c in
-                        ChannelStrip(c: m.binding(c.id), live: m.live.contains(c.id), routing: m.secondOn,
+                        ChannelStrip(c: m.binding(c.id), live: m.live.contains(c.id), routing: m.routingOn,
+                                     second: m.secondOn, micBus: m.micBusOn,
                                      meters: m.meters, effects: { FXWindows.shared.open(m, c.id) }) {
                             FXWindows.shared.close(m, c.id)
                             m.remove(c.id)
@@ -36,10 +37,15 @@ struct ContentView: View {
                             .overlay(Rectangle().strokeBorder(ink, style: StrokeStyle(lineWidth: 1, dash: [2, 2])))
                     }
                     Rectangle().fill(ink).frame(width: 1).padding(.horizontal, 3)
-                    MasterStrip(title: m.secondOn ? "Master A" : "Master",
-                                symbol: m.secondOn ? "a.square.fill" : "speaker.wave.2.fill",
+                    MasterStrip(title: m.routingOn ? "Master A" : "Master",
+                                symbol: m.routingOn ? "a.square.fill" : "speaker.wave.2.fill",
                                 db: $m.masterDb, muted: $m.masterMuted, slot: MixEngine.masterSlot, meters: m.meters,
                                 fxOn: m.masterFX.anyOn) { FXWindows.shared.open(m, Mixer.masterKey) }
+                    if m.micBusOn {
+                        MasterStrip(title: "Mic Out", symbol: "m.square.fill", db: $m.micDb,
+                                    muted: $m.micMuted, slot: MixEngine.virtualSlot, meters: m.meters,
+                                    fxOn: m.micFX.anyOn) { FXWindows.shared.open(m, Mixer.micKey) }
+                    }
                     if m.secondOn {
                         MasterStrip(title: "Master B", symbol: "b.square.fill", db: $m.masterBDb,
                                     muted: $m.masterBMuted, slot: MixEngine.masterBSlot, meters: m.meters,
@@ -66,9 +72,7 @@ struct ContentView: View {
                         HStack(spacing: 10) {
                             L("Virtual mic:")
                             if m.virtualMic != nil {
-                                Text(m.secondUID == VirtualMic.uid
-                                     ? "tick B on a strip to send it"
-                                     : "set Second to Submix Mic to use it").font(.geneva(10))
+                                Text("tick Mic on a strip to send it").font(.geneva(10))
                                 Spacer(minLength: 0)
                                 Button("Remove…") { m.changeVirtualMic(install: false) }
                                     .buttonStyle(ClassicButtonStyle()).fixedSize().disabled(m.micBusy)
@@ -114,7 +118,9 @@ struct ContentView: View {
 struct ChannelStrip: View {
     @Binding var c: Channel
     let live: Bool
-    let routing: Bool
+    let routing: Bool               // more than one place to send to, so show the boxes
+    let second: Bool
+    let micBus: Bool
     let meters: Meters
     let effects: () -> Void
     let remove: () -> Void
@@ -142,9 +148,13 @@ struct ChannelStrip: View {
                 if routing {
                     HStack(spacing: 9) {
                         ClassicCheckbox(label: "A", isOn: $c.toA)
-                        ClassicCheckbox(label: "B", isOn: $c.toB)
+                        if second { ClassicCheckbox(label: "B", isOn: $c.toB) }
                     }
                     .help("Which outputs this channel plays to: A is the main output, B the second.")
+                }
+                if micBus {
+                    ClassicCheckbox(label: "Mic", isOn: $c.toMic)
+                        .help("Send this channel to the Submix Mic virtual microphone, for other apps to hear.")
                 }
             }
         }

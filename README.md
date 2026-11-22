@@ -22,8 +22,8 @@ headphones). Apps you haven't added play as normal.
   a noise gate, EQ, compressor, ducker (turn this channel down while another one plays), voice
   changer (pitch and robot), delay and reverb. The button turns black while any are on.
 - **Virtual mic**: **Install…** adds a microphone called *Submix Mic* that other apps can pick.
-  It is the second output: tick **B** on a strip and that strip, effects and all, is what a
-  call hears. Installing asks for your password and restarts the Mac's audio for a moment.
+  Tick **Mic** on a strip and that strip, effects and all, is what a call hears. **Mic Out**
+  is its master. Installing asks for your password and restarts the Mac's audio for a moment.
 - **Limiter** turns a mix that is too loud down smoothly instead of clipping it.
 - **Sidetone** plays your own mic back to you, from the mic you pick, with a small meter.
 - **Scenes**: type a name and Save to keep the whole setup, then recall it from the Scene menu.

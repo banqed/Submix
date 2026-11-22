@@ -9,6 +9,7 @@ struct MixPlan: Equatable {
     var inputs: [Int: String] = [:]             // slot → input device UID (mic and line-in strips, sidetone)
     var output: String                          // bus A device UID
     var second: String?                         // bus B device UID
+    var virtual: String?                        // mic bus device UID (the Submix Mic driver)
     var lowLatency = false                      // small IO buffer, for sidetone
 }
 
@@ -16,7 +17,7 @@ struct MixPlan: Equatable {
 /// touches reference counts or locks. A new one is swapped in whenever the layout changes.
 private struct RenderContext {
     let state: UnsafeMutablePointer<Float>
-    let mix: UnsafeMutablePointer<Float>        // six work buffers: A left, A right, B left, B right, source left, right
+    let mix: UnsafeMutablePointer<Float>        // eight work buffers: A, B, the source being mixed, and the mic bus, left and right each
     let fx: UnsafeMutablePointer<SlotFX>        // one per slot
     let rate: Float
     let tapSlots: UnsafeMutablePointer<Int32>
@@ -28,10 +29,13 @@ private struct RenderContext {
     let outAStreams: Int
     let outB: Int                               // -1 when there is no second output
     let outBStreams: Int
+    let outM: Int                               // -1 when the mic bus is not in use
+    let outMStreams: Int
     let release: Float                          // limiter recovery, per sample
 }
 
-/// Sums app taps and hardware inputs into one or two output devices.
+/// Sums app taps and hardware inputs into up to three mixes: the main output (bus A), a
+/// second output (bus B) and the virtual microphone (the mic bus).
 ///
 /// Each app gets a tap that mutes the app's normal output while it is being read. The taps,
 /// the input devices and the output devices sit in one private aggregate device, so a single
@@ -41,18 +45,20 @@ final class MixEngine {
     static let masterSlot = maxSlots            // bus A master
     static let masterBSlot = maxSlots + 1       // bus B master
     static let micSlot = maxSlots + 2           // sidetone
-    private static let slotCount = maxSlots + 3
+    static let virtualSlot = maxSlots + 3       // mic bus master
+    private static let slotCount = maxSlots + 4
     private static let lowLatencyFrames: UInt32 = 128
     private static let maxFrames = 8192
     private static let limiterCeiling: Float = 0.891        // -1 dBFS
 
     // Per-slot state, shared with the callback as plain floats.
-    private static let fields = 12
+    private static let fields = 14
     private static let fTargetL = 0, fTargetR = 1, fTargetA = 2, fTargetB = 3
     private static let fNowL = 4, fNowR = 5, fNowA = 6, fNowB = 7
     private static let fPeakL = 8, fPeakR = 9
     private static let fMono = 10               // 0 stereo, 1 average the first two channels, 2 first channel only
     private static let fLimiter = 11            // masters only: the limiter's current gain
+    private static let fTargetM = 12, fNowM = 13
     private static let gLimiterOn = slotCount * fields
     private static let gInputBuffers = gLimiterOn + 1       // debug: buffers seen by the last callback
 
@@ -86,9 +92,9 @@ final class MixEngine {
         let n = Self.slotCount * Self.fields + 2
         state = .allocate(capacity: n)
         state.initialize(repeating: 0, count: n)
-        for slot in [Self.masterSlot, Self.masterBSlot] { state[slot * Self.fields + Self.fLimiter] = 1 }
-        mix = .allocate(capacity: Self.maxFrames * 6)
-        mix.initialize(repeating: 0, count: Self.maxFrames * 6)
+        for slot in [Self.masterSlot, Self.masterBSlot, Self.virtualSlot] { state[slot * Self.fields + Self.fLimiter] = 1 }
+        mix = .allocate(capacity: Self.maxFrames * 8)
+        mix.initialize(repeating: 0, count: Self.maxFrames * 8)
         fx = .allocate(capacity: Self.slotCount)
         for slot in 0..<Self.slotCount { (fx + slot).initialize(to: SlotFX()) }
         live = .allocate(capacity: 1)
@@ -98,12 +104,14 @@ final class MixEngine {
     // MARK: Controls (safe to call at any time)
 
     /// A source's level on each side after fader, pan and mute, and which buses it feeds.
-    func setSource(slot: Int, left: Float, right: Float, toA: Bool, toB: Bool, mono: Mono = .stereo) {
+    func setSource(slot: Int, left: Float, right: Float, toA: Bool, toB: Bool, toMic: Bool = false,
+                   mono: Mono = .stereo) {
         let s = state + slot * Self.fields
         s[Self.fTargetL] = left
         s[Self.fTargetR] = right
         s[Self.fTargetA] = toA ? 1 : 0
         s[Self.fTargetB] = toB ? 1 : 0
+        s[Self.fTargetM] = toMic ? 1 : 0
         s[Self.fMono] = mono.rawValue
     }
 
@@ -159,7 +167,8 @@ final class MixEngine {
             shutdown()
             return
         }
-        if isRunning, let r = running, r.output == plan.output, r.second == plan.second, r.inputs == plan.inputs,
+        if isRunning, let r = running, r.output == plan.output, r.second == plan.second, r.virtual == plan.virtual,
+           r.inputs == plan.inputs,
            r.lowLatency == plan.lowLatency, updateTaps(plan, names) {
             running = plan
             return
@@ -205,10 +214,11 @@ final class MixEngine {
     private func startIO(_ plan: MixPlan) {
         let order = taps.keys.sorted()
 
-        // Buffers arrive grouped by sub-device, in list order: main output, second output, then
-        // the input devices. A device used twice appears once. Taps come after all of them.
+        // Buffers arrive grouped by sub-device, in list order: main output, second output, the
+        // virtual mic, then the input devices. A device used twice appears once. Taps come after all of them.
         var uids = [plan.output]
         if let second = plan.second, !uids.contains(second) { uids.append(second) }
+        if let virtual = plan.virtual, !uids.contains(virtual) { uids.append(virtual) }
         for uid in Set(plan.inputs.values).sorted() where !uids.contains(uid) { uids.append(uid) }
         var inIndex: [String: Int] = [:], outIndex: [String: Int] = [:], outStreams: [String: Int] = [:]
         var inTotal = 0, outTotal = 0
@@ -259,9 +269,11 @@ final class MixEngine {
         let pairs = plan.inputs.keys.sorted().map { ($0, inIndex[plan.inputs[$0]!] ?? 0) }
         for slot in order + pairs.map(\.0) { fadeIn(slot) }
         let secondIndex = plan.second.flatMap { $0 == plan.output ? nil : outIndex[$0] } ?? -1
+        let virtualIndex = plan.virtual.flatMap { $0 == plan.output || $0 == plan.second ? nil : outIndex[$0] } ?? -1
         swap(context(order: order, firstTap: firstTap, inputs: pairs,
                      outAStreams: outStreams[plan.output] ?? 1,
                      outB: secondIndex, outBStreams: plan.second.flatMap { outStreams[$0] } ?? 0,
+                     outM: virtualIndex, outMStreams: plan.virtual.flatMap { outStreams[$0] } ?? 0,
                      release: Float(exp(-1 / (0.15 * max(rate, 8000))))))
 
         let live = self.live
@@ -276,10 +288,10 @@ final class MixEngine {
             return
         }
         running = plan
-        dlog("running: \(order.count) tap(s), \(pairs.count) input(s) → \(plan.output)\(plan.second.map { " + \($0)" } ?? "")")
+        dlog("running: \(order.count) tap(s), \(pairs.count) input(s) → \(plan.output)\(plan.second.map { " + \($0)" } ?? "")\(plan.virtual.map { " + mic bus \($0)" } ?? "")")
         if debugLogging {
             let frames = CA.value(aggregate, kAudioDevicePropertyBufferFrameSize, initial: UInt32(0)) ?? 0
-            dlog("  \(rate) Hz, \(frames) frames per cycle, inputs at \(pairs), second output at buffer \(secondIndex)")
+            dlog("  \(rate) Hz, \(frames) frames per cycle, inputs at \(pairs), second output at buffer \(secondIndex), mic bus at buffer \(virtualIndex)")
             for scope in [kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput] {
                 for s in CA.array(aggregate, kAudioDevicePropertyStreams, scope, of: AudioObjectID.self) {
                     if let f = CA.value(s, kAudioStreamPropertyVirtualFormat, initial: AudioStreamBasicDescription()) {
@@ -355,14 +367,15 @@ final class MixEngine {
 
     private func fadeIn(_ slot: Int) {
         let s = state + slot * Self.fields
-        for f in [Self.fNowL, Self.fNowR, Self.fNowA, Self.fNowB] { s[f] = 0 }
+        for f in [Self.fNowL, Self.fNowR, Self.fNowA, Self.fNowB, Self.fNowM] { s[f] = 0 }
         fx[slot].reset = true          // no echoes left over from whatever used the slot before
     }
 
     // MARK: Render contexts
 
     private func context(order: [Int], firstTap: Int, inputs: [(Int, Int)], outAStreams: Int, outB: Int,
-                         outBStreams: Int, release: Float) -> UnsafeMutablePointer<RenderContext> {
+                         outBStreams: Int, outM: Int = -1, outMStreams: Int = 0,
+                         release: Float) -> UnsafeMutablePointer<RenderContext> {
         let tapSlots = UnsafeMutablePointer<Int32>.allocate(capacity: max(order.count, 1))
         for (i, slot) in order.enumerated() { tapSlots[i] = Int32(slot) }
         let pairs = UnsafeMutablePointer<Int32>.allocate(capacity: max(inputs.count * 2, 1))
@@ -374,7 +387,7 @@ final class MixEngine {
         c.initialize(to: RenderContext(state: state, mix: mix, fx: fx, rate: rate, tapSlots: tapSlots, tapCount: order.count,
                                        firstTap: firstTap, inputs: pairs, inputCount: inputs.count, outA: 0,
                                        outAStreams: outAStreams, outB: outB, outBStreams: outBStreams,
-                                       release: release))
+                                       outM: outM, outMStreams: outMStreams, release: release))
         return c
     }
 
@@ -382,7 +395,7 @@ final class MixEngine {
     private func context(like c: RenderContext, order: [Int]) -> UnsafeMutablePointer<RenderContext> {
         let inputs = (0..<c.inputCount).map { (Int(c.inputs[$0 * 2]), Int(c.inputs[$0 * 2 + 1])) }
         return context(order: order, firstTap: c.firstTap, inputs: inputs, outAStreams: c.outAStreams, outB: c.outB,
-                       outBStreams: c.outBStreams, release: c.release)
+                       outBStreams: c.outBStreams, outM: c.outM, outMStreams: c.outMStreams, release: c.release)
     }
 
     /// Hands the callback a new context. The old one is freed later, once no callback can still hold it.
@@ -450,6 +463,9 @@ final class MixEngine {
         vDSP_vclr(aR, 1, vDSP_Length(n))
         vDSP_vclr(bL, 1, vDSP_Length(n))
         vDSP_vclr(bR, 1, vDSP_Length(n))
+        let mL = c.mix + 6 * maxFrames, mR = c.mix + 7 * maxFrames
+        vDSP_vclr(mL, 1, vDSP_Length(n))
+        vDSP_vclr(mR, 1, vDSP_Length(n))
         Effects.beginCycle(c.fx, slotCount)
 
         // Hardware inputs sit at fixed buffers before the taps.
@@ -471,6 +487,11 @@ final class MixEngine {
             if c.fx[masterBSlot].p.active { Effects.process(c.fx + masterBSlot, c.fx, slotCount, bL, bR, n, c.rate) }
             master(c, masterBSlot, bL, bR, n)
             write(outs, c.outB, c.outBStreams, bL, bR, n)
+        }
+        if c.outM >= 0 {
+            if c.fx[virtualSlot].p.active { Effects.process(c.fx + virtualSlot, c.fx, slotCount, mL, mR, n, c.rate) }
+            master(c, virtualSlot, mL, mR, n)
+            write(outs, c.outM, c.outMStreams, mL, mR, n)
         }
     }
 
@@ -498,24 +519,28 @@ final class MixEngine {
         }
         if c.fx[slot].p.active { Effects.process(c.fx + slot, c.fx, slotCount, sL, sR, frames, c.rate) }
 
-        var gl = s[fNowL], gr = s[fNowR], ga = s[fNowA], gb = s[fNowB]
+        var gl = s[fNowL], gr = s[fNowR], ga = s[fNowA], gb = s[fNowB], gm = s[fNowM]
         let inv = 1 / Float(frames)
         let dl = (s[fTargetL] - gl) * inv, dr = (s[fTargetR] - gr) * inv
-        let da = (s[fTargetA] - ga) * inv, db = (s[fTargetB] - gb) * inv
+        let da = (s[fTargetA] - ga) * inv, db = (s[fTargetB] - gb) * inv, dm = (s[fTargetM] - gm) * inv
         let aL = c.mix, aR = c.mix + maxFrames, bL = c.mix + 2 * maxFrames, bR = c.mix + 3 * maxFrames
+        let mL = c.mix + 6 * maxFrames, mR = c.mix + 7 * maxFrames
         var peakL: Float = 0, peakR: Float = 0
         for i in 0..<frames {
-            gl += dl; gr += dr; ga += da; gb += db
+            gl += dl; gr += dr; ga += da; gb += db; gm += dm
             let l = sL[i] * gl
             let r = sR[i] * gr
             aL[i] += l * ga
             aR[i] += r * ga
             bL[i] += l * gb
             bR[i] += r * gb
+            mL[i] += l * gm
+            mR[i] += r * gm
             peakL = max(peakL, abs(l))
             peakR = max(peakR, abs(r))
         }
         s[fNowL] = s[fTargetL]; s[fNowR] = s[fTargetR]; s[fNowA] = s[fTargetA]; s[fNowB] = s[fTargetB]
+        s[fNowM] = s[fTargetM]
         if peakL > s[fPeakL] { s[fPeakL] = peakL }
         if peakR > s[fPeakR] { s[fPeakR] = peakR }
     }

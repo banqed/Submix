@@ -55,7 +55,7 @@ struct FXEditor: View {
     var body: some View {
         let fx = m.fxBinding(key)
         let now = activity.values[key] ?? SIMD3(0, 0, 1)
-        let isMaster = key == Mixer.masterKey || key == Mixer.masterBKey
+        let isMaster = key.hasPrefix("master:")
         ClassicWindowFrame("\(m.fxTitle(key) ?? "Removed") Effects", onClose: onClose) {
             HStack(alignment: .top, spacing: 14) {
                 VStack(spacing: 16) {
