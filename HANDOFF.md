@@ -6,7 +6,8 @@ _Last updated 2026-12-15._
 A per-app audio mixer for macOS. Each app you add (Discord, Spotify, a browser) or hardware input (a mic, a line-in) gets a channel strip with a fader, pan, meter, Mute and Solo. Submix sums them and plays the mix to one output device, for example AirPods, and optionally a second mix (bus B) to a second device. Same 1-bit Mac System 4 look as AutoClicker, Lookout and Relabel (`~/Documents/dev/…`).
 
 ## Current state
-- **v0.6.1** (set in `build.sh`), committed and pushed 2026-12-15: https://github.com/banqed/Submix (branch `main`, no tags or releases). The user sometimes edits the README on GitHub, so fetch and rebase before pushing.
+- **v0.6.2** (set in `build.sh`), committed and pushed 2026-12-15: https://github.com/banqed/Submix (branch `main`, no tags or releases). The user sometimes edits the README on GitHub, so fetch and rebase before pushing.
+- **v0.6.2 (2026-12-15):** menu bar mode is now **on by default** (`menuBar` unset reads as true), because the user asked for the close box to tuck Submix into the menu bar. The Menu bar checkbox still turns it off. Verified in a test copy with fresh settings: the sliders icon appears in the menu bar at launch, by screenshot. Not checked: clicking the close box in this build (hide was verified in v0.3.0 and that code is unchanged).
 - **v0.6.1 (2026-12-15):** a **System Sounds** channel in Add Channel. The user asked for Messages; its chimes, like every alert and notification sound, are played by the `systemsoundserverd` daemon and not by the app, so they cannot be split per app. Verified in a test copy: a beep and a notification sound both showed on the strip's and the master's peaks, and the strip (bell icon, titled "Sounds") by screenshot. Not checked: a real incoming Messages chime, and by ear.
 - v0.6.0 (2026-11-22) gave the virtual mic its own bus (a Mic box on each strip and a Mic Out master), so the second output is free again.
 - v0.3.0 (2026-11-21) added: input strips, pan, a second output with per-strip A/B routing, the master limiter, a sidetone mic picker and meter, scenes, menu bar mode, and in-place tap updates.
@@ -87,7 +88,7 @@ To try things without touching the real settings, copy `Submix.app`, change its 
 - **Input strips:** channel IDs starting `input:` hold a device UID. The strip reads that device's first stream: Mono on plays channel 1 on both sides, Mono off plays channels 1 and 2 as left and right. Needs Microphone permission.
 - **Sidetone:** an input source in its own slot (`micSlot`), from the mic picked beside the checkbox (or the system input), averaged to mono, sent to bus A only at the popup's level. While it's on, the IO buffer is 128 frames to keep the delay short. Bypass turns it off too.
 - **Scenes:** a `MixScene` is the channel list with all strip settings, both master levels and the sidetone switch and level. Devices are not part of it. Recall replaces the strips; strips already up keep their engine slot so their audio isn't interrupted.
-- **Menu bar mode:** with the Menu bar box ticked a status item appears, and the close box hides the window and switches the app to an accessory (no Dock icon) instead of quitting. The item's menu has Show/Hide, Bypass, Mute Master, the scenes, the status line and Quit.
+- **Menu bar mode:** with the Menu bar box ticked (the default since v0.6.2) a status item appears, and the close box hides the window and switches the app to an accessory (no Dock icon) instead of quitting. The item's menu has Show/Hide, Bypass, Mute Master, the scenes, the status line and Quit.
 - **Helper processes:** Discord, Chrome and others play from helper processes. `AppLookup.owner` maps each Core Audio process to an app using the process itself if it's a regular app, then `responsibility_get_pid_responsible_for_pid` (private, looked up with `dlsym`), then the parent chain. A channel taps every process that maps to its bundle ID.
 - **Sync:** `Mixer.sync()` runs on Core Audio listeners (process list, device list, default output and input) and a 2-second timer.
 - **Permission:** `CapturePermission` calls `TCCAccessPreflight` / `TCCAccessRequest` in the private TCC framework for `kTCCServiceAudioCapture`, because there's no public way to ask. If the symbols disappear it reports "granted" and the app still works. Apps are only tapped when the status is granted, so an unanswered prompt can never leave an app muted.
@@ -107,7 +108,7 @@ To try things without touching the real settings, copy `Submix.app`, change its 
 - A strip with neither A nor B ticked is tapped but heard nowhere.
 - Input strips only read the first stream's first two channels. A multi-channel interface has no channel picker yet.
 - If the output device also has inputs (a USB interface), the aggregate opens them too, so the mic indicator may light. The audio isn't used.
-- Closing the window quits, like the other apps, which also stops the mixing.
+- With the Menu bar box unticked, closing the window quits, like the other apps, which also stops the mixing.
 - Running the binary directly from a terminal makes TCC judge the terminal, not Submix. Use `open Submix.app` to test the real permission flow.
 
 ## Ideas not done

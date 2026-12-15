@@ -40,8 +40,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Menu bar mode
 
-    /// With "Menu bar" ticked the close box only hides the window, and Submix keeps mixing
-    /// from its menu bar icon (and leaves the Dock). Otherwise closing quits, as before.
+    /// With "Menu bar" ticked (the default) the close box only hides the window, and Submix
+    /// keeps mixing from its menu bar icon (and leaves the Dock). Unticked, closing quits.
     private func closeWindow() {
         guard mixer.menuBar else {
             NSApp.terminate(nil)

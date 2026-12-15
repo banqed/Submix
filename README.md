@@ -29,7 +29,7 @@ headphones). Apps you haven't added play as normal.
 - **Limiter** turns a mix that is too loud down smoothly instead of clipping it.
 - **Sidetone** plays your own mic back to you, from the mic you pick, with a small meter.
 - **Scenes**: type a name and Save to keep the whole setup, then recall it from the Scene menu.
-- **Menu bar**: tick it and closing the window keeps Submix mixing from a menu bar icon.
+- **Menu bar**: on by default. Closing the window tucks Submix into a menu bar icon, where it keeps mixing; click the icon for Show, Bypass, Mute Master, scenes and Quit. Untick it and closing the window quits.
 - **Meters** show each channel after its fader, and the final mix.
 - **Bypass** hands every app back to its normal output without quitting.
 - Channels are remembered. An app that isn't running or isn't making sound shows as *silent*

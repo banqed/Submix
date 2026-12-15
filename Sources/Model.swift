@@ -203,7 +203,7 @@ final class Mixer: ObservableObject {
         sidetone = defaults.bool(forKey: "sidetone")
         sidetoneDb = defaults.object(forKey: "sidetoneDb") as? Double ?? -12
         sidetoneMic = defaults.string(forKey: "sidetoneMic") ?? Self.systemDefault
-        menuBar = defaults.bool(forKey: "menuBar")
+        menuBar = defaults.object(forKey: "menuBar") as? Bool ?? true
         if let data = defaults.data(forKey: "channels"),
            var saved = try? JSONDecoder().decode([Channel].self, from: data) {
             saved = Array(saved.prefix(MixEngine.maxSlots))
