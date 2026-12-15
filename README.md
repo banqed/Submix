@@ -16,6 +16,8 @@ headphones). Apps you haven't added play as normal.
 - **Fader**: −48 to +6 dB, off at the bottom. Double-click for 0 dB.
 - **Pan**, **Mute** and **Solo** per channel, plus a **Master** fader and mute.
 - **Inputs**: a mic or line-in as a strip. **Mono** plays its first channel on both sides.
+- **System Sounds**: also under Add Channel. It is every alert and notification sound on the
+  Mac, the Messages chimes included, because macOS plays them all from one place.
 - **Second output**: pick a second device and every strip gets **A** and **B** boxes, so a
   recorder or monitor can have its own mix with its own master.
 - **Effects**: every strip and master has an **Effects** button that opens its own window with

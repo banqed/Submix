@@ -131,6 +131,8 @@ struct ChannelStrip: View {
         }) {
             if c.isInput {
                 Image(systemName: "mic.fill").font(.system(size: 20)).frame(width: 32, height: 32)
+            } else if c.id == SystemSounds.id {
+                Image(systemName: "bell.fill").font(.system(size: 20)).frame(width: 32, height: 32)
             } else {
                 DitheredIcon(bundleID: c.id)
             }

@@ -1,12 +1,13 @@
 # Submix: handoff notes
 
-_Last updated 2026-11-22._
+_Last updated 2026-12-15._
 
 ## What it is
 A per-app audio mixer for macOS. Each app you add (Discord, Spotify, a browser) or hardware input (a mic, a line-in) gets a channel strip with a fader, pan, meter, Mute and Solo. Submix sums them and plays the mix to one output device, for example AirPods, and optionally a second mix (bus B) to a second device. Same 1-bit Mac System 4 look as AutoClicker, Lookout and Relabel (`~/Documents/dev/…`).
 
 ## Current state
-- **v0.6.0** (set in `build.sh`), committed and pushed 2026-11-22: https://github.com/banqed/Submix (branch `main`, no tags or releases). The user sometimes edits the README on GitHub, so fetch and rebase before pushing.
+- **v0.6.1** (set in `build.sh`), committed and pushed 2026-12-15: https://github.com/banqed/Submix (branch `main`, no tags or releases). The user sometimes edits the README on GitHub, so fetch and rebase before pushing.
+- **v0.6.1 (2026-12-15):** a **System Sounds** channel in Add Channel. The user asked for Messages; its chimes, like every alert and notification sound, are played by the `systemsoundserverd` daemon and not by the app, so they cannot be split per app. Verified in a test copy: a beep and a notification sound both showed on the strip's and the master's peaks, and the strip (bell icon, titled "Sounds") by screenshot. Not checked: a real incoming Messages chime, and by ear.
 - v0.6.0 (2026-11-22) gave the virtual mic its own bus (a Mic box on each strip and a Mic Out master), so the second output is free again.
 - v0.3.0 (2026-11-21) added: input strips, pan, a second output with per-strip A/B routing, the master limiter, a sidetone mic picker and meter, scenes, menu bar mode, and in-place tap updates.
 - v0.4.0 (2026-11-21) added the effects: gate, EQ, compressor, ducker, voice changer, delay and reverb on every strip and both masters, with an editor window per strip. The user chose built-in effects over real VST/AU plugins or hosting third-party ones.
@@ -82,6 +83,7 @@ To try things without touching the real settings, copy `Submix.app`, change its 
 - **Pan** is a balance law: centre is unity on both sides and panning turns the far side down.
 - **Buses:** A is the main output, B the second, and the mic bus feeds the virtual microphone. Each strip's A, B and Mic boxes are its sends. The B box shows while a second output is chosen and the Mic box while the driver is installed; with neither, everything goes to A whatever the boxes say. Each bus has its own master slot (Master A, Master B, Mic Out), meter, effects and limiter. The driver is only added to the aggregate while some strip has Mic ticked, so ticking the first one or unticking the last rebuilds the device.
 - **Limiter:** per bus, after the master fader. When the level would pass −1 dBFS the gain drops at once to hold it there, then recovers with a 150 ms time constant. There is no look-ahead, so no added delay. A hard ±1 ceiling follows, and is all that's left when the Limiter box is off. Master meters read before the limiter, so they still show overs.
+- **System Sounds:** the channel ID `system:sounds` (`SystemSounds` in `Audio.swift`) taps the Core Audio process whose bundle ID is `systemsoundserverd`. `CA.audioByApp` files that process under this ID, and `Mixer.sync` always offers it in Add Channel, playing or not, since it only plays for a moment at a time.
 - **Input strips:** channel IDs starting `input:` hold a device UID. The strip reads that device's first stream: Mono on plays channel 1 on both sides, Mono off plays channels 1 and 2 as left and right. Needs Microphone permission.
 - **Sidetone:** an input source in its own slot (`micSlot`), from the mic picked beside the checkbox (or the system input), averaged to mono, sent to bus A only at the popup's level. While it's on, the IO buffer is 128 frames to keep the delay short. Bypass turns it off too.
 - **Scenes:** a `MixScene` is the channel list with all strip settings, both master levels and the sidetone switch and level. Devices are not part of it. Recall replaces the strips; strips already up keep their engine slot so their audio isn't interrupted.

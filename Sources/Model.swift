@@ -39,7 +39,7 @@ enum Taper {
 struct Channel: Codable, Identifiable, Equatable {
     static let inputPrefix = "input:"
 
-    var id: String                  // bundle ID, or "input:" + device UID
+    var id: String                  // bundle ID, "input:" + device UID, or SystemSounds.id
     var name: String
     var db = 0.0
     var pan = 0.0                   // -1 left … +1 right
@@ -55,7 +55,8 @@ struct Channel: Codable, Identifiable, Equatable {
     var isInput: Bool { id.hasPrefix(Self.inputPrefix) }
     var inputUID: String? { isInput ? String(id.dropFirst(Self.inputPrefix.count)) : nil }
     var short: String {
-        name.replacingOccurrences(of: "Google ", with: "").replacingOccurrences(of: "Microsoft ", with: "")
+        if id == SystemSounds.id { return "Sounds" }
+        return name.replacingOccurrences(of: "Google ", with: "").replacingOccurrences(of: "Microsoft ", with: "")
             .replacingOccurrences(of: "MacBook Pro ", with: "").replacingOccurrences(of: "Microphone", with: "Mic")
     }
 
@@ -545,7 +546,8 @@ final class Mixer: ObservableObject {
             guard let id = app.bundleIdentifier, seen.insert(id).inserted else { continue }
             list.append(Candidate(id: id, name: app.localizedName ?? id, playing: audio[id]?.playing ?? false))
         }
-        for (id, a) in audio where a.playing && seen.insert(id).inserted {      // menu bar and background players
+        // System Sounds is always on offer: it only plays for a moment at a time.
+        for (id, a) in audio where (a.playing || id == SystemSounds.id) && seen.insert(id).inserted {   // and menu bar and background players
             list.append(Candidate(id: id, name: a.name, playing: true))
         }
         list.sort { ($0.playing ? 0 : 1, $0.name.lowercased()) < ($1.playing ? 0 : 1, $1.name.lowercased()) }

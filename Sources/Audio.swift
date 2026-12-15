@@ -136,6 +136,14 @@ enum AppLookup {
     }
 }
 
+/// macOS plays alert, notification and interface sounds (the Messages chimes included) from one
+/// background service, not from the app they belong to. It gets a channel of its own.
+enum SystemSounds {
+    static let id = "system:sounds"
+    static let name = "System Sounds"
+    static let process = "systemsoundserverd"
+}
+
 /// The audio processes belonging to one app.
 struct AppAudio {
     var name: String
@@ -149,11 +157,17 @@ extension CA {
         var out: [String: AppAudio] = [:]
         let me = getpid()
         for object in array(systemObject, kAudioHardwarePropertyProcessObjectList, of: AudioObjectID.self) {
-            guard let pid = value(object, kAudioProcessPropertyPID, initial: pid_t(0)), pid != me, pid > 0,
-                  let app = AppLookup.owner(of: pid), let key = app.bundleIdentifier,
-                  app.processIdentifier != me else { continue }
+            guard let pid = value(object, kAudioProcessPropertyPID, initial: pid_t(0)), pid != me, pid > 0 else { continue }
+            let key: String, name: String
+            if string(object, kAudioProcessPropertyBundleID) == SystemSounds.process {
+                (key, name) = (SystemSounds.id, SystemSounds.name)
+            } else {
+                guard let app = AppLookup.owner(of: pid), let id = app.bundleIdentifier,
+                      app.processIdentifier != me else { continue }
+                (key, name) = (id, app.localizedName ?? id)
+            }
             let playing = (value(object, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0)) ?? 0) != 0
-            var entry = out[key] ?? AppAudio(name: app.localizedName ?? key, objects: [], playing: false)
+            var entry = out[key] ?? AppAudio(name: name, objects: [], playing: false)
             entry.objects.append(object)
             entry.playing = entry.playing || playing
             out[key] = entry
